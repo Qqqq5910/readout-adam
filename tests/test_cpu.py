@@ -362,3 +362,85 @@ def test_colab_notebook_is_valid_nbformat4() -> None:
     for cell in code_cells:
         src = "".join(cell["source"])
         assert len(src.strip()) > 0
+
+
+def test_analyze_avoids_double_reading_shards_and_consolidated(tmp_path: Path) -> None:
+    import duckdb
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from readout_adam.analyze import _register_parquet_dir
+
+    tdir = tmp_path / "track_a"
+    tdir.mkdir()
+    tbl = pa.table({"arm": ["auto_eps", "auto_eps"], "seed": [0, 0], "task_idx": [0, 1], "new_task_acc": [0.8, 0.7]})
+    pq.write_table(tbl, tdir / "a1_lop__auto_eps__s0.parquet")
+    pq.write_table(tbl, tdir / "a1_lop.parquet")
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert _register_parquet_dir(con, "track_a", tdir)
+        assert con.execute("SELECT COUNT(*) FROM track_a").fetchone()[0] == 2
+        # Fallback to consolidated-only directory when shards are absent
+        (tdir / "a1_lop__auto_eps__s0.parquet").unlink()
+        assert _register_parquet_dir(con, "track_a_cons", tdir)
+        assert con.execute("SELECT COUNT(*) FROM track_a_cons").fetchone()[0] == 2
+    finally:
+        con.close()
+
+
+def test_fp32_master_updates_at_3e5_where_pure_bf16_stalls() -> None:
+    from readout_adam.optimizer import AutoEpsAdamW
+
+    w_fp32 = nn.Parameter(torch.full((4, 8), 0.05, dtype=torch.float32))
+    w_bf16 = nn.Parameter(torch.full((4, 8), 0.05, dtype=torch.bfloat16))
+    w0_fp32 = w_fp32.detach().clone()
+    w0_bf16 = w_bf16.detach().clone()
+
+    opt_fp32 = AutoEpsAdamW(
+        [{"params": [w_fp32], "lr": 3e-5, "weight_decay": 0.1, "eps": 1e-8, "is_readout": True}],
+        c=1.0,
+    )
+    opt_bf16 = AutoEpsAdamW(
+        [{"params": [w_bf16], "lr": 3e-5, "weight_decay": 0.1, "eps": 1e-8, "is_readout": True}],
+        c=1.0,
+    )
+    for _ in range(5):
+        w_fp32.grad = torch.ones_like(w_fp32) * 0.5
+        w_bf16.grad = torch.ones_like(w_bf16) * 0.5
+        opt_fp32.step(active_rows=torch.tensor([0, 1]))
+        opt_bf16.step(active_rows=torch.tensor([0, 1]))
+
+    assert float((w_fp32.detach() - w0_fp32).abs().max().item()) > 1e-4
+    # Pure bf16 master weights silently swallow lr=3e-5 steps at |w|=0.05
+    assert torch.equal(w_bf16.detach(), w0_bf16)
+
+
+def test_config_arms_match_exp_lop_and_smoke_schemas_include_new_fields(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    from readout_adam.exp_lop import DEFAULT_ARMS
+
+    cfg = json.loads((REPO_ROOT / "configs" / "kill_test.json").read_text(encoding="utf-8"))
+    assert cfg["track_a"]["arms"] == DEFAULT_ARMS
+    assert "auto_snr_sgd" in cfg["track_a"]["arms"]
+
+    res_a = tmp_path / "ra"
+    res_b = tmp_path / "rb"
+    subprocess.run(
+        [sys.executable, "-m", "readout_adam.exp_lop", "--smoke", "--synthetic", "--arms", "auto_eps", "--tracks", "a1", "--out-dir", str(res_a), "--ckpt-dir", str(tmp_path / "ca")],
+        cwd=str(REPO_ROOT),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [sys.executable, "-m", "readout_adam.exp_llm", "--smoke", "--skip-precheck", "--arms", "auto_eps", "--lrs", "3e-5", "--out-dir", str(res_b), "--ckpt-dir", str(tmp_path / "cb")],
+        cwd=str(REPO_ROOT),
+        check=True,
+        capture_output=True,
+    )
+    assert "num_classes" in pq.read_table(res_a / "a1_lop.parquet").column_names
+    b_cols = pq.read_table(res_b / "llm_runs.parquet").column_names
+    assert "target_eval_loss" in b_cols
+    assert "target_gain" in b_cols
+

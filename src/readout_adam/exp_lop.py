@@ -44,6 +44,7 @@ TRACK_A_SCHEMA = pa.schema(
         ("seed", pa.int64()),
         ("task_idx", pa.int64()),
         ("global_step", pa.int64()),
+        ("num_classes", pa.int64()),
         ("new_task_acc", pa.float64()),
         ("old_task_acc", pa.float64()),
         ("mean_seen_acc", pa.float64()),
@@ -131,6 +132,8 @@ def _build_optimizer(
     sgd_momentum: float,
     weight_decay: float,
     auto_eps_c: float,
+    singular_clip_c: float = 2.0,
+    singular_clip_every_tasks: int = 1,
 ) -> tuple[torch.optim.Optimizer, SingularClip | None, bool]:
     if arm == "adamw_1e8":
         return make_adamw(model, model.head, lr=adam_lr, weight_decay=weight_decay, eps=1e-8), None, False
@@ -157,7 +160,11 @@ def _build_optimizer(
         )
     if arm == "singular_clip":
         opt = make_adamw(model, model.head, lr=adam_lr, weight_decay=weight_decay, eps=1e-8)
-        return opt, SingularClip(c=2.0, period_k=1, include_head=False), False
+        return (
+            opt,
+            SingularClip(c=singular_clip_c, period_k=singular_clip_every_tasks, include_head=False),
+            False,
+        )
     if arm == "head_reset":
         return make_adamw(model, model.head, lr=adam_lr, weight_decay=weight_decay, eps=1e-8), None, True
     if arm == "sgd_m":
@@ -308,6 +315,8 @@ def run_single_track_a(
         sgd_momentum=float(tcfg["sgd_momentum"]),
         weight_decay=float(tcfg["weight_decay"]),
         auto_eps_c=float(tcfg["auto_eps_c"]),
+        singular_clip_c=float(tcfg.get("singular_clip_c", 2.0)),
+        singular_clip_every_tasks=int(tcfg.get("singular_clip_every_tasks", 1)),
     )
 
     rows: list[dict[str, Any]] = []
@@ -331,6 +340,10 @@ def run_single_track_a(
         prev_silent = ck["prev_silent"]
         collapse_task = int(ck["collapse_task"])
         recent_accs = list(ck["recent_accs"])
+        if "np_rng_state" in ck:
+            np_rng.bit_generator.state = ck["np_rng_state"]
+        if "torch_rng_state" in ck:
+            torch.set_rng_state(ck["torch_rng_state"])
         print(f"[resume] {ckpt_path.name} from task {start_task}/{num_tasks}")
 
     def _task_spec(ti: int) -> tuple[torch.Tensor, list[int], list[int]]:
@@ -451,6 +464,7 @@ def run_single_track_a(
                 "seed": int(seed),
                 "task_idx": int(ti),
                 "global_step": int(global_step),
+                "num_classes": int(num_classes),
                 "new_task_acc": float(new_acc),
                 "old_task_acc": float(old_acc),
                 "mean_seen_acc": float(mean_seen_acc),
@@ -482,6 +496,8 @@ def run_single_track_a(
                     "prev_silent": prev_silent,
                     "collapse_task": collapse_task,
                     "recent_accs": recent_accs[-collapse_win:],
+                    "np_rng_state": np_rng.bit_generator.state,
+                    "torch_rng_state": torch.get_rng_state(),
                 },
                 ckpt_path,
             )
@@ -534,7 +550,11 @@ def main() -> None:
         seeds = [int(s) for s in args.seeds.split(",") if s.strip()] if args.seeds else [int(s) for s in raw_cfg["seeds"]]
         synthetic = bool(args.synthetic)
 
-    arms = [a.strip() for a in args.arms.split(",") if a.strip()] if args.arms else list(DEFAULT_ARMS)
+    arms = (
+        [a.strip() for a in args.arms.split(",") if a.strip()]
+        if args.arms
+        else [str(a) for a in raw_cfg.get("arms", DEFAULT_ARMS)]
+    )
     track_keys = [t.strip() for t in args.tracks.split(",") if t.strip()]
     tracks = []
     for tk in track_keys:

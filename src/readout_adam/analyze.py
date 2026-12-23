@@ -178,15 +178,21 @@ def bootstrap_ci(
     return (mean, float(lo), float(hi))
 
 
-def _sql_glob(directory: Path) -> str:
-    return (directory.resolve() / "*.parquet").as_posix().replace("'", "''")
-
-
 def _register_parquet_dir(con: duckdb.DuckDBPyConnection, view_name: str, directory: Path) -> bool:
-    if not directory.exists() or not any(directory.glob("*.parquet")):
+    if not directory.exists():
         return False
-    glob = _sql_glob(directory)
-    con.execute(f"CREATE VIEW {view_name} AS SELECT * FROM read_parquet('{glob}', union_by_name=true)")
+    # Prefer per-run shards (*__s*.parquet) to avoid double-reading consolidated outputs
+    # that live in the same directory; fall back to all Parquet files if only consolidated exist.
+    shards = sorted(directory.glob("*__s*.parquet"))
+    files = shards if shards else sorted(directory.glob("*.parquet"))
+    if not files:
+        return False
+    quoted_list = ", ".join(
+        "'" + p.resolve().as_posix().replace("'", "''") + "'" for p in files
+    )
+    con.execute(
+        f"CREATE VIEW {view_name} AS SELECT * FROM read_parquet([{quoted_list}], union_by_name=true)"
+    )
     return True
 
 

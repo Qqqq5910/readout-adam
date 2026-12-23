@@ -12,7 +12,8 @@
       "active_gate",
       "singular_clip",
       "head_reset",
-      "auto_eps"
+      "auto_eps",
+      "auto_snr_sgd"
     ],
     "a1_lop": {
       "dataset": "permuted_mnist",
@@ -26,6 +27,7 @@
       "sgd_momentum": 0.9,
       "weight_decay": 0.0,
       "singular_clip_c": 2.0,
+      "singular_clip_every_tasks": 1,
       "auto_eps_c": 1.0,
       "collapse_window": 5,
       "collapse_acc_threshold": 0.05
@@ -43,11 +45,12 @@
       "sgd_momentum": 0.9,
       "weight_decay": 0.0,
       "singular_clip_c": 2.0,
+      "singular_clip_every_tasks": 1,
       "auto_eps_c": 1.0
     }
   },
   "track_b": {
-    "description": "Pythia-160M bf16 continual adaptation (with body-frozen vs head-frozen 3e-4 pre-check)",
+    "description": "Pythia-160M fp32-master + bf16-autocast continual adaptation (with body-frozen vs head-frozen 3e-4 pre-check)",
     "model_id": "EleutherAI/pythia-160m",
     "model_revision": "main",
     "seeds": [0, 1, 2],

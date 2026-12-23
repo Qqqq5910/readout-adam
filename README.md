@@ -28,7 +28,7 @@ Let `a_k = 1[∃ (x_i, y_i) ∈ B : y_i = k]` mark active target rows in batch `
    - **Active rows (`a_k = 1`):** exact standard `Δw_k = -η · (m_hat_k / (sqrt(v_hat_k) + ε) + λ w_k)` (**`1.000×` `AdamW` parity**).
    - **Absent rows (`a_k = 0`):** `s_ref(t) = max(median_{k: a_k=1}(sqrt(v_hat_k)), ε)` (in `fp32`), `Δw_k = -η · (m_hat_k / (sqrt(v_hat_k) + ε + c · s_ref(t)) + λ w_k)` (optional `absent_wd=False`; `selective=False` retained solely for uniform-head ablation; empty `active_rows` falls back safely to `ε`).
    - Tiny silent-row background leak (`g ≈ 1e-5` vs `s_ref = 1.0`) is **auto-damped (`~100,000×`)**; confident false-positive rows (`g ≈ 0.9` vs `s_ref = 1.0`) keep **`~47%` step (`0.9 / 1.9`)** and remain suppressed. Reduces identically to `AdamW` when `c = 0`.
-2. **`AutoSNRSGD`** — SGD+momentum twin for non-Adam streams: computes `s_ref_g = max(median_{k: a_k=1}(||g_k||), 1e-12)` strictly on the **raw task gradient before weight decay**, scales absent rows' raw gradient by `clip(||g_k|| / (c · s_ref_g), 0, 1)`, and then applies decoupled weight decay (exact `SGD+m` parity on active rows and at `c = 0`).
+2. **`AutoSNRSGD`** — SGD+momentum twin for non-Adam streams: computes `s_ref_g = max(median_{k: a_k=1}(||g_k||), 1e-12)` strictly on the **raw task gradient before weight decay**, scales absent rows' raw gradient by `clip(||g_k|| / (c · s_ref_g), 0, 1)`, and then applies standard coupled L2 weight decay (exact `SGD+m` parity on active rows and at `c = 0`).
 3. **`ActiveGateAdamW` / `ActiveGateSGD`** — Zero-hyperparameter ablation control generalizing `2610.09835` §5.1 per-step batch gating (freezes grad, `m`, `v`, and optional WD on `a_k = 0`; disables gating on input lookup if embeddings are tied).
 
 ---

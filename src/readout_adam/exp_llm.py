@@ -13,6 +13,7 @@ all training, drift telemetry, checkpointing, resume, and Parquet export paths a
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -44,6 +45,8 @@ TRACK_B_SCHEMA = pa.schema(
         ("step", pa.int64()),
         ("tokens_seen", pa.int64()),
         ("target_loss", pa.float64()),
+        ("target_eval_loss", pa.float64()),
+        ("target_gain", pa.float64()),
         ("target_ppl", pa.float64()),
         ("forgetting_loss", pa.float64()),
         ("forgetting_delta", pa.float64()),
@@ -129,6 +132,10 @@ def _make_synthetic_batches(
     ]
 
 
+def _use_bf16_autocast(device: torch.device) -> bool:
+    return device.type == "cuda" and bool(torch.cuda.is_bf16_supported())
+
+
 def _load_real_model_and_streams(
     model_id: str,
     model_revision: str,
@@ -138,18 +145,25 @@ def _load_real_model_and_streams(
     total_tokens: int,
     seed: int,
     device: torch.device,
-) -> tuple[nn.Module, list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
-    """Load Pythia-160M and streaming HF token chunks (requires `readout-adam[llm]`)."""
+    *,
+    n_target_eval_batches: int = 4,
+) -> tuple[nn.Module, list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
+    """Load Pythia-160M (fp32 master weights for bf16 autocast) and streaming HF token chunks."""
     from datasets import load_dataset  # type: ignore[import-untyped]
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
 
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     tok = AutoTokenizer.from_pretrained(model_id, revision=model_revision)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id, revision=model_revision, torch_dtype=dtype
-    ).to(device)
+    # Keep fp32 master weights & optimizer states so lr=3e-5 and WD never underflow in bf16.
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, revision=model_revision, dtype=torch.float32
+        ).to(device)
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, revision=model_revision, torch_dtype=torch.float32
+        ).to(device)
     if getattr(model.config, "tie_word_embeddings", False):
         raise ValueError("Track B expects untied output embeddings (e.g. EleutherAI/pythia-160m).")
 
@@ -173,27 +187,46 @@ def _load_real_model_and_streams(
             raise RuntimeError(f"Empty stream from {ds_name}/{ds_cfg}")
         return out
 
+    extra_tokens = n_target_eval_batches * batch_size * seq_len
     if domain == "korean":
-        train_batches = _chunk_stream("wikimedia/wikipedia", "20231101.ko", "text", total_tokens)
+        raw_train = _chunk_stream("wikimedia/wikipedia", "20231101.ko", "text", total_tokens + extra_tokens)
     elif domain == "code":
-        train_batches = _chunk_stream("codeparrot/codeparrot-clean", None, "content", total_tokens)
+        raw_train = _chunk_stream("codeparrot/codeparrot-clean", None, "content", total_tokens + extra_tokens)
     else:
         raise ValueError(f"Unknown domain {domain!r}; expected 'korean' or 'code'.")
 
-    forget_batches = _chunk_stream("wikitext", "wikitext-2-raw-v1", "text", max(8 * batch_size * seq_len, 16384))
+    if len(raw_train) <= n_target_eval_batches:
+        raise RuntimeError(
+            f"Stream for domain={domain!r} yielded only {len(raw_train)} batches; need > {n_target_eval_batches}."
+        )
+    target_eval_batches = raw_train[:n_target_eval_batches]
+    train_batches = raw_train[n_target_eval_batches:]
+
+    forget_tokens = max(8 * batch_size * seq_len, 16384)
+    try:
+        forget_batches = _chunk_stream("Salesforce/wikitext", "wikitext-2-raw-v1", "text", forget_tokens)
+    except Exception:
+        forget_batches = _chunk_stream("wikitext", "wikitext-2-raw-v1", "text", forget_tokens)
+
     all_toks = torch.cat([b.reshape(-1) for b in train_batches])
     seen_mask = torch.zeros(model.config.vocab_size, dtype=torch.bool)
     seen_mask[all_toks] = True
-    return model, train_batches, forget_batches[:8], seen_mask
+    return model, train_batches, target_eval_batches, forget_batches[:8], seen_mask
 
 
 @torch.no_grad()
 def _eval_lm_loss(model: nn.Module, batches: list[torch.Tensor], device: torch.device) -> float:
     model.eval()
+    use_amp = _use_bf16_autocast(device)
     losses = []
     for bx in batches:
         bx = bx.to(device)
-        logits = _extract_logits(model, bx)
+        with (
+            torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+            if use_amp
+            else contextlib.nullcontext()
+        ):
+            logits = _extract_logits(model, bx)
         shift_logits = logits[:, :-1, :].reshape(-1, logits.shape[-1])
         shift_labels = bx[:, 1:].reshape(-1)
         losses.append(float(F.cross_entropy(shift_logits.float(), shift_labels).item()))
@@ -280,11 +313,12 @@ def run_single_track_b(
         model: nn.Module = TinyUntiedLM(vocab_size=vocab_size, d_model=48, n_heads=4, seq_len=seq_len).to(device)
         tok_range = (0, 96) if domain == "korean" else (64, 256)
         train_batches = _make_synthetic_batches(n_steps * grad_accum, micro_bs, seq_len, vocab_size, tok_range, seed + 11)
+        target_eval_batches = _make_synthetic_batches(2, micro_bs, seq_len, vocab_size, tok_range, seed + 55)
         forget_batches = _make_synthetic_batches(4, micro_bs, seq_len, vocab_size, (300, 480), seed + 99)
         seen_mask = torch.zeros(vocab_size, dtype=torch.bool)
         seen_mask[tok_range[0] : tok_range[1]] = True
     else:
-        model, train_batches, forget_batches, seen_mask = _load_real_model_and_streams(
+        model, train_batches, target_eval_batches, forget_batches, seen_mask = _load_real_model_and_streams(
             str(cfg["model_id"]),
             str(cfg["model_revision"]),
             domain=domain,
@@ -296,11 +330,13 @@ def run_single_track_b(
         )
         n_steps = max(1, len(train_batches) // grad_accum)
 
+    use_amp = _use_bf16_autocast(device)
     readout = _get_readout_module(model)
     w_init = readout.weight.detach().float().cpu().clone()
     seen_mask_cpu = seen_mask.cpu()
     absent_mask_cpu = ~seen_mask_cpu
     base_forget_loss = _eval_lm_loss(model, forget_batches, device)
+    base_target_loss = _eval_lm_loss(model, target_eval_batches, device)
     opt = _configure_arm(arm, model, readout, lr=lr, weight_decay=wd, auto_eps_c=auto_c)
 
     rows: list[dict[str, Any]] = []
@@ -313,6 +349,7 @@ def run_single_track_b(
         opt.load_state_dict(ck["opt"])
         w_init = ck["w_init"]
         base_forget_loss = float(ck["base_forget_loss"])
+        base_target_loss = float(ck.get("base_target_loss", base_target_loss))
         rows = list(ck["rows"])
         start_step = int(ck["next_step"])
         tokens_seen = int(ck["tokens_seen"])
@@ -327,7 +364,12 @@ def run_single_track_b(
         for ai in range(grad_accum):
             bx = train_batches[step * grad_accum + ai].to(device)
             active_tokens.append(bx[:, 1:].reshape(-1))
-            logits = _extract_logits(model, bx)
+            with (
+                torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                if use_amp
+                else contextlib.nullcontext()
+            ):
+                logits = _extract_logits(model, bx)
             shift_logits = logits[:, :-1, :].reshape(-1, logits.shape[-1])
             shift_labels = bx[:, 1:].reshape(-1)
             loss = F.cross_entropy(shift_logits.float(), shift_labels) / float(grad_accum)
@@ -355,6 +397,7 @@ def run_single_track_b(
         is_eval = ((step + 1) % eval_every == 0) or ((step + 1) == n_steps) or (step == 0)
         if is_eval:
             f_loss = _eval_lm_loss(model, forget_batches, device)
+            t_eval_loss = _eval_lm_loss(model, target_eval_batches, device)
             w_cur = readout.weight.detach().float().cpu()
             drift = (w_cur - w_init).norm(dim=1)
             abs_drift = float(drift[absent_mask_cpu].mean().item()) if bool(absent_mask_cpu.any()) else math.nan
@@ -370,7 +413,9 @@ def run_single_track_b(
                     "step": int(step + 1),
                     "tokens_seen": int(tokens_seen),
                     "target_loss": float(step_loss),
-                    "target_ppl": float(math.exp(min(20.0, step_loss))),
+                    "target_eval_loss": float(t_eval_loss),
+                    "target_gain": float(base_target_loss - t_eval_loss),
+                    "target_ppl": float(math.exp(min(20.0, t_eval_loss))),
                     "forgetting_loss": float(f_loss),
                     "forgetting_delta": float(f_loss - base_forget_loss),
                     "absent_vocab_drift": abs_drift,
@@ -391,6 +436,7 @@ def run_single_track_b(
                     "opt": opt.state_dict(),
                     "w_init": w_init,
                     "base_forget_loss": base_forget_loss,
+                    "base_target_loss": base_target_loss,
                     "rows": rows,
                     "next_step": step + 1,
                     "tokens_seen": tokens_seen,
@@ -422,6 +468,10 @@ def main() -> None:
     parser.add_argument("--ckpt-dir", type=Path, default=Path("checkpoints/track_b"))
     parser.add_argument("--precheck-only", action="store_true")
     parser.add_argument("--skip-precheck", action="store_true")
+    parser.add_argument("--arms", type=str, default="")
+    parser.add_argument("--domains", type=str, default="")
+    parser.add_argument("--lrs", type=str, default="")
+    parser.add_argument("--seeds", type=str, default="")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--device", type=str, default="auto")
@@ -435,16 +485,16 @@ def main() -> None:
 
     if args.smoke:
         pre_arms = list(cfg["precheck_arms"])
-        main_arms = list(cfg["arms"])
-        domains = ["korean"]
-        lrs = [3e-5, 3e-4]
-        seeds = [0]
+        main_arms = [a.strip() for a in args.arms.split(",") if a.strip()] if args.arms else list(cfg["arms"])
+        domains = [d.strip() for d in args.domains.split(",") if d.strip()] if args.domains else ["korean"]
+        lrs = [float(x) for x in args.lrs.split(",") if x.strip()] if args.lrs else [3e-5, 3e-4]
+        seeds = [int(s) for s in args.seeds.split(",") if s.strip()] if args.seeds else [0]
     else:
         pre_arms = list(cfg["precheck_arms"])
-        main_arms = list(cfg["arms"])
-        domains = list(cfg["domains"])
-        lrs = [float(x) for x in cfg["lrs"]]
-        seeds = [int(s) for s in cfg["seeds"]]
+        main_arms = [a.strip() for a in args.arms.split(",") if a.strip()] if args.arms else list(cfg["arms"])
+        domains = [d.strip() for d in args.domains.split(",") if d.strip()] if args.domains else list(cfg["domains"])
+        lrs = [float(x) for x in args.lrs.split(",") if x.strip()] if args.lrs else [float(x) for x in cfg["lrs"]]
+        seeds = [int(s) for s in args.seeds.split(",") if s.strip()] if args.seeds else [int(s) for s in cfg["seeds"]]
 
     if not args.skip_precheck:
         for arm in pre_arms:
