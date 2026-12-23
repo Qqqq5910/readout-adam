@@ -1,0 +1,14 @@
+readout-adam
+Copyright 2026 readout-adam contributors
+
+Licensed under the Apache License, Version 2.0.
+This repository contains clean-room research implementations inspired by:
+- Han, Song, & Park (Oct 7, 2026), "A Deafening Silence: Catastrophic Forgetting
+  Lives in the Output Embeddings of Tokens the Data Never Speaks", arXiv:2610.09835v1
+- Fang, Wang, & Ezzat (Dec 10, 2026), "Do Dead Units Stay Dead? A Unit-Level Study
+  of Loss of Plasticity", arXiv:2612.17786v1 (abstract-level details only)
+- Luo, Lee, Saxe, & Sclocchi (Nov 24, 2026), "Two Timescales of Forgetting in
+  Fine-tuning of Language Models", arXiv:2611.33302v1
+- Kastner, De La Vega, & Farahmand (Aug 18, 2026), "SingularClip: Preventing
+  Spectral Collapse to Maintain Plasticity in Continual and Reinforcement Learning",
+  arXiv:2608.18319v1

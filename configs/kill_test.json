@@ -1,0 +1,74 @@
+{
+  "project": "readout-adam",
+  "version": "0.1.0",
+  "estimated_total_colab_cus": "11-37 CUs (L4/G4, <=40 CU kill-test cap)",
+  "track_a": {
+    "description": "Non-reset Loss of Plasticity (A1) + Dual Retention & Plasticity (A2)",
+    "seeds": [0, 1, 2, 3, 4],
+    "arms": [
+      "adamw_1e8",
+      "sgd_m",
+      "adamw_eps1e4",
+      "active_gate",
+      "singular_clip",
+      "head_reset",
+      "auto_eps"
+    ],
+    "a1_lop": {
+      "dataset": "permuted_mnist",
+      "num_tasks": 500,
+      "steps_per_task": 200,
+      "batch_size": 128,
+      "hidden_dim": 256,
+      "num_classes": 100,
+      "adam_lr": 3e-4,
+      "sgd_lr": 0.02,
+      "sgd_momentum": 0.9,
+      "weight_decay": 0.0,
+      "singular_clip_c": 2.0,
+      "auto_eps_c": 1.0,
+      "collapse_window": 5,
+      "collapse_acc_threshold": 0.05
+    },
+    "a2_dual": {
+      "dataset": "disjoint_stream",
+      "num_tasks": 20,
+      "classes_per_task": 5,
+      "total_classes": 100,
+      "steps_per_task": 150,
+      "batch_size": 64,
+      "hidden_dim": 256,
+      "adam_lr": 3e-4,
+      "sgd_lr": 0.02,
+      "sgd_momentum": 0.9,
+      "weight_decay": 0.0,
+      "singular_clip_c": 2.0,
+      "auto_eps_c": 1.0
+    }
+  },
+  "track_b": {
+    "description": "Pythia-160M bf16 continual adaptation (with body-frozen vs head-frozen 3e-4 pre-check)",
+    "model_id": "EleutherAI/pythia-160m",
+    "model_revision": "main",
+    "seeds": [0, 1, 2],
+    "lrs": [3e-5, 3e-4],
+    "domains": ["korean", "code"],
+    "arms": ["adamw_1e8", "adamw_eps1e4", "active_gate", "auto_eps"],
+    "precheck_arms": ["adamw_1e8", "body_frozen", "head_frozen"],
+    "total_tokens": 40000000,
+    "precheck_tokens": 5000000,
+    "seq_len": 512,
+    "micro_batch_size": 8,
+    "grad_accum_steps": 4,
+    "weight_decay": 0.1,
+    "auto_eps_c": 1.0,
+    "checkpoint_every_steps": 100,
+    "eval_every_steps": 100
+  },
+  "pass_fail_gates": {
+    "track_a_collapse_delay_factor_min": 5.0,
+    "track_b_3e5_forgetting_reduction_min": 0.70,
+    "track_b_3e5_learn_tolerance": 0.03,
+    "track_b_3e4_beats_eps1e4_pp_min": 0.10
+  }
+}
